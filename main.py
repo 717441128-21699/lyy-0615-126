@@ -10,7 +10,7 @@ from typing import Optional
 from config import AUTH_CODE_EXPIRES, AUTH_CODE_LENGTH, REFRESH_TOKEN_EXPIRES
 from models import ClientRegistrationRequest, AuditLogEntry
 from storage import storage, _to_aware
-from jwt_utils import create_access_token, decode_and_validate_token
+from jwt_utils import create_access_token, decode_and_validate_token, get_public_keys_jwks
 
 app = FastAPI(title="OAuth2 Authorization Server", version="2.0.0")
 
@@ -31,6 +31,19 @@ class IntrospectResponse(BaseModel):
     exp: Optional[int] = None
     iat: Optional[int] = None
     iss: Optional[str] = None
+    jti: Optional[str] = None
+
+
+class TokenVerifyResponse(BaseModel):
+    allowed: bool
+    active: bool
+    token_scope: Optional[str] = None
+    required_scope: Optional[str] = None
+    sub: Optional[str] = None
+    client_id: Optional[str] = None
+    reason: Optional[str] = None
+    error: Optional[str] = None
+    exp: Optional[int] = None
     jti: Optional[str] = None
 
 
@@ -425,7 +438,7 @@ def introspect_token(
             )
             raise HTTPException(status_code=401, detail="invalid_client")
 
-    validate_audience = client_id if client_id and client_secret else None
+    validate_audience = client_id if client_id else None
     result = decode_and_validate_token(token, client_id=validate_audience)
 
     if isinstance(result, str):
@@ -457,6 +470,127 @@ def introspect_token(
         iss=result.get("iss"),
         jti=result.get("jti"),
     )
+
+
+@app.post("/token/verify")
+def verify_token_access(
+    request: Request,
+    token: str = Form(...),
+    required_scope: str = Form(...),
+    client_id: Optional[str] = Form(None),
+    client_secret: Optional[str] = Form(None),
+):
+    client_ip = _get_client_ip(request)
+
+    if client_id and client_secret:
+        if not storage.validate_client(client_id, client_secret):
+            storage.log_audit(
+                event_type="verify_failed",
+                client_id=client_id,
+                ip_address=client_ip,
+                detail="client authentication failed for token verify",
+            )
+            raise HTTPException(status_code=401, detail="invalid_client")
+
+    validate_audience = client_id if client_id else None
+    result = decode_and_validate_token(token, client_id=validate_audience)
+
+    if isinstance(result, str):
+        storage.log_audit(
+            event_type="verify_inactive",
+            client_id=client_id,
+            ip_address=client_ip,
+            detail=f"Token verify inactive: {result}, required_scope={required_scope}",
+        )
+        error_reason_map = {
+            "token_expired": "token is expired",
+            "invalid_audience": "token audience does not match client_id",
+            "invalid_issuer": "token issuer is invalid",
+            "invalid_signature": "token signature is invalid",
+            "token_revoked": "token has been revoked",
+            "missing_kid": "token missing kid header",
+            "unknown_kid": "unknown signing key id",
+        }
+        reason = error_reason_map.get(result, f"token validation failed: {result}")
+        return TokenVerifyResponse(
+            allowed=False,
+            active=False,
+            required_scope=required_scope,
+            reason=reason,
+            error=result,
+        )
+
+    token_client = result.get("aud")
+    if validate_audience and token_client != validate_audience:
+        storage.log_audit(
+            event_type="verify_aud_mismatch",
+            client_id=client_id,
+            ip_address=client_ip,
+            detail=f"Token audience '{token_client}' does not match requesting client '{validate_audience}'",
+        )
+        return TokenVerifyResponse(
+            allowed=False,
+            active=True,
+            token_scope=result.get("scope"),
+            required_scope=required_scope,
+            sub=result.get("sub"),
+            client_id=token_client,
+            reason="token audience mismatch",
+            error="invalid_audience",
+            exp=result.get("exp"),
+            jti=result.get("jti"),
+        )
+
+    token_scope_str = result.get("scope", "")
+    token_scopes = set(token_scope_str.split()) if token_scope_str else set()
+    required_scopes = set(required_scope.split())
+
+    if not required_scopes.issubset(token_scopes):
+        missing = required_scopes - token_scopes
+        storage.log_audit(
+            event_type="scope_insufficient",
+            client_id=token_client,
+            user_id=result.get("sub"),
+            ip_address=client_ip,
+            detail=f"Insufficient scope. Token has '{token_scope_str}', required '{required_scope}', missing: {missing}",
+        )
+        return TokenVerifyResponse(
+            allowed=False,
+            active=True,
+            token_scope=token_scope_str,
+            required_scope=required_scope,
+            sub=result.get("sub"),
+            client_id=token_client,
+            reason=f"insufficient scope: missing {missing}",
+            error="scope_insufficient",
+            exp=result.get("exp"),
+            jti=result.get("jti"),
+        )
+
+    storage.log_audit(
+        event_type="scope_granted",
+        client_id=token_client,
+        user_id=result.get("sub"),
+        ip_address=client_ip,
+        detail=f"Access granted. Token scope '{token_scope_str}' covers required '{required_scope}'",
+    )
+
+    return TokenVerifyResponse(
+        allowed=True,
+        active=True,
+        token_scope=token_scope_str,
+        required_scope=required_scope,
+        sub=result.get("sub"),
+        client_id=token_client,
+        reason="access granted",
+        exp=result.get("exp"),
+        jti=result.get("jti"),
+    )
+
+
+@app.get("/.well-known/jwks.json")
+def jwks_endpoint():
+    return get_public_keys_jwks()
 
 
 @app.post("/revoke")
@@ -502,17 +636,68 @@ def get_audit_logs(
     event_type: Optional[str] = Query(None),
     client_id: Optional[str] = Query(None),
     user_id: Optional[str] = Query(None),
+    start_time: Optional[str] = Query(None),
+    end_time: Optional[str] = Query(None),
     limit: int = Query(100, le=500),
+    offset: int = Query(0, ge=0),
 ):
     client_ip = _get_client_ip(request)
-    logs = storage.get_audit_logs(
+
+    start_dt = None
+    end_dt = None
+    try:
+        if start_time:
+            if start_time.endswith("Z"):
+                start_time = start_time[:-1] + "+00:00"
+            start_dt = datetime.fromisoformat(start_time)
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=timezone.utc)
+        if end_time:
+            if end_time.endswith("Z"):
+                end_time = end_time[:-1] + "+00:00"
+            end_dt = datetime.fromisoformat(end_time)
+            if end_dt.tzinfo is None:
+                end_dt = end_dt.replace(tzinfo=timezone.utc)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid time format: {e}. Use ISO 8601 (e.g., 2026-06-16T00:00:00Z)")
+
+    result = storage.get_audit_logs(
         event_type=event_type,
         client_id=client_id,
         user_id=user_id,
+        start_time=start_dt,
+        end_time=end_dt,
         limit=limit,
+        offset=offset,
     )
+
+    failure_event_types = [
+        "auth_code_replay", "refresh_token_reuse", "scope_violation",
+        "pkce_verifier_mismatch", "pkce_missing_verifier", "introspect_failed",
+        "introspect_aud_mismatch", "token_revoked", "verify_failed",
+        "verify_aud_mismatch", "scope_insufficient", "auth_failed", "token_failed"
+    ]
+
+    stats = {}
+    for et in failure_event_types:
+        if event_type and event_type != et:
+            continue
+        count_result = storage.get_audit_logs(
+            event_type=et,
+            client_id=client_id,
+            user_id=user_id,
+            start_time=start_dt,
+            end_time=end_dt,
+            limit=1,
+        )
+        stats[et] = count_result["total"]
+
     return {
-        "total": len(logs),
+        "total": result["total"],
+        "offset": result["offset"],
+        "limit": result["limit"],
+        "summary": result["summary"],
+        "failure_stats": stats,
         "logs": [
             {
                 "id": log.id,
@@ -522,8 +707,9 @@ def get_audit_logs(
                 "user_id": log.user_id,
                 "ip_address": log.ip_address,
                 "detail": log.detail,
+                "is_failure": log.event_type in failure_event_types,
             }
-            for log in logs
+            for log in result["logs"]
         ],
     }
 
@@ -537,12 +723,15 @@ def discovery():
         "token_endpoint": f"{base}/token",
         "introspection_endpoint": f"{base}/introspect",
         "revocation_endpoint": f"{base}/revoke",
+        "jwks_uri": f"{base}/.well-known/jwks.json",
         "registration_endpoint": f"{base}/register",
+        "token_verification_endpoint": f"{base}/token/verify",
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["plain", "S256"],
         "token_endpoint_auth_methods_supported": ["client_secret_post", "none"],
-        "scopes_supported": ["read", "write", "admin"],
+        "scopes_supported": ["read", "write", "admin", "profile"],
+        "id_token_signing_alg_values_supported": ["RS256"],
     }
 
 

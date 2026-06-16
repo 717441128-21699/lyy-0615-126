@@ -417,7 +417,10 @@ class Storage:
     def get_audit_logs(self, event_type: str | None = None,
                        client_id: str | None = None,
                        user_id: str | None = None,
-                       limit: int = 100) -> list[AuditLogEntry]:
+                       start_time: datetime | None = None,
+                       end_time: datetime | None = None,
+                       limit: int = 100,
+                       offset: int = 0) -> dict:
         session = self._get_session()
         try:
             query = session.query(AuditLogModel).order_by(AuditLogModel.timestamp.desc())
@@ -427,8 +430,29 @@ class Storage:
                 query = query.filter(AuditLogModel.client_id == client_id)
             if user_id:
                 query = query.filter(AuditLogModel.user_id == user_id)
-            models = query.limit(limit).all()
-            return [m.to_pydantic() for m in models]
+            if start_time:
+                naive_start = start_time.replace(tzinfo=None) if start_time.tzinfo else start_time
+                query = query.filter(AuditLogModel.timestamp >= naive_start)
+            if end_time:
+                naive_end = end_time.replace(tzinfo=None) if end_time.tzinfo else end_time
+                query = query.filter(AuditLogModel.timestamp <= naive_end)
+
+            total = query.count()
+            models = query.offset(offset).limit(limit).all()
+
+            summary = {}
+            if event_type:
+                summary["filtered_by_event_type"] = event_type
+            if client_id:
+                summary["filtered_by_client_id"] = client_id
+
+            return {
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "summary": summary,
+                "logs": [m.to_pydantic() for m in models]
+            }
         finally:
             session.close()
 
