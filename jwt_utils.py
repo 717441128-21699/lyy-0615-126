@@ -85,3 +85,7 @@ def decode_and_validate_token(token: str, client_id: str | None = None) -> dict 
 
 def get_public_keys_jwks():
     return get_jwks()
+
+
+def decode_header(token: str) -> dict:
+    return jwt.get_unverified_header(token)

@@ -1,18 +1,43 @@
+import os
 import secrets
 import hashlib
 import base64
 from datetime import datetime, timezone
-from fastapi import FastAPI, HTTPException, Query, Form, Request
+from fastapi import FastAPI, HTTPException, Query, Form, Request, Depends
 from fastapi.responses import RedirectResponse, JSONResponse
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from typing import Optional
 
-from config import AUTH_CODE_EXPIRES, AUTH_CODE_LENGTH, REFRESH_TOKEN_EXPIRES
+from config import AUTH_CODE_EXPIRES, AUTH_CODE_LENGTH, REFRESH_TOKEN_EXPIRES, rotate_keys, get_jwks, get_active_key
 from models import ClientRegistrationRequest, AuditLogEntry
 from storage import storage, _to_aware
-from jwt_utils import create_access_token, decode_and_validate_token, get_public_keys_jwks
+from jwt_utils import create_access_token, decode_and_validate_token, get_public_keys_jwks, decode_header
 
 app = FastAPI(title="OAuth2 Authorization Server", version="2.0.0")
+
+bearer_scheme = HTTPBearer()
+
+
+def _extract_token_info(token: str) -> dict:
+    try:
+        unverified = decode_header(token)
+        kid = unverified.get("kid", "?")
+    except Exception:
+        kid = "?"
+    return {"kid": kid}
+
+
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+def _require_bearer(credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)):
+    token = credentials.credentials
+    result = decode_and_validate_token(token)
+    if isinstance(result, str):
+        raise HTTPException(status_code=401, detail=f"invalid_token: {result}", headers={"WWW-Authenticate": "Bearer"})
+    return result
 
 
 class TokenResponse(BaseModel):
@@ -446,7 +471,7 @@ def introspect_token(
             event_type="introspect_inactive",
             client_id=client_id,
             ip_address=client_ip,
-            detail=f"Token introspection returned inactive: {result}",
+            detail=f"Token introspection returned inactive: {result}, token_digest={_token_digest(token)}",
         )
         return IntrospectResponse(active=False)
 
@@ -455,8 +480,9 @@ def introspect_token(
         storage.log_audit(
             event_type="introspect_aud_mismatch",
             client_id=client_id,
+            user_id=result.get("sub"),
             ip_address=client_ip,
-            detail=f"Token audience '{token_client}' does not match requesting client '{validate_audience}'",
+            detail=f"Token audience '{token_client}' does not match requesting client '{validate_audience}', user={result.get('sub')}, jti={result.get('jti', '')[:12]}...",
         )
         return IntrospectResponse(active=False)
 
@@ -500,7 +526,7 @@ def verify_token_access(
             event_type="verify_inactive",
             client_id=client_id,
             ip_address=client_ip,
-            detail=f"Token verify inactive: {result}, required_scope={required_scope}",
+            detail=f"Token verify inactive: {result}, required_scope={required_scope}, token_digest={_token_digest(token)}",
         )
         error_reason_map = {
             "token_expired": "token is expired",
@@ -525,8 +551,9 @@ def verify_token_access(
         storage.log_audit(
             event_type="verify_aud_mismatch",
             client_id=client_id,
+            user_id=result.get("sub"),
             ip_address=client_ip,
-            detail=f"Token audience '{token_client}' does not match requesting client '{validate_audience}'",
+            detail=f"Token audience '{token_client}' does not match requesting client '{validate_audience}', user={result.get('sub')}, jti={result.get('jti', '')[:12]}...",
         )
         return TokenVerifyResponse(
             allowed=False,
@@ -726,12 +753,107 @@ def discovery():
         "jwks_uri": f"{base}/.well-known/jwks.json",
         "registration_endpoint": f"{base}/register",
         "token_verification_endpoint": f"{base}/token/verify",
+        "resource_endpoint": f"{base}/resource",
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["plain", "S256"],
         "token_endpoint_auth_methods_supported": ["client_secret_post", "none"],
         "scopes_supported": ["read", "write", "admin", "profile"],
         "id_token_signing_alg_values_supported": ["RS256"],
+    }
+
+
+@app.post("/admin/keys/rotate")
+def rotate_signing_key(
+    request: Request,
+    new_kid: Optional[str] = Form(None),
+    admin_secret: str = Form(...),
+):
+    if admin_secret != os.environ.get("OAUTH2_ADMIN_SECRET", "admin-secret-change-me"):
+        raise HTTPException(status_code=403, detail="invalid admin secret")
+
+    result = rotate_keys(new_kid)
+    active_key = get_active_key()
+    storage.log_audit(
+        event_type="key_rotated",
+        ip_address=_get_client_ip(request),
+        detail=f"Signing key rotated. New active kid={active_key['kid']}, total keys={len(result['keys'])}",
+    )
+    return {
+        "status": "rotated",
+        "active_kid": active_key["kid"],
+        "total_keys": len(result["keys"]),
+        "jwks": get_jwks(),
+    }
+
+
+@app.get("/admin/keys")
+def list_signing_keys(
+    request: Request,
+):
+    jwks_data = get_jwks()
+    keys_info = []
+    for k in jwks_data["keys"]:
+        keys_info.append({
+            "kid": k["kid"],
+            "alg": k["alg"],
+            "status": k["status"],
+        })
+    return {
+        "total": len(keys_info),
+        "keys": keys_info,
+    }
+
+
+@app.get("/resource/read")
+def resource_read(payload: dict = Depends(_require_bearer)):
+    token_scopes = set(payload.get("scope", "").split())
+    if "read" not in token_scopes:
+        storage.log_audit(
+            event_type="scope_insufficient",
+            client_id=payload.get("aud"),
+            user_id=payload.get("sub"),
+            detail=f"/resource/read access denied. Token scope='{payload.get('scope')}', required='read', jti={payload.get('jti', '')[:12]}...",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "scope_insufficient",
+                "message": f"Token scope '{payload.get('scope')}' does not include 'read'",
+                "required_scope": "read",
+                "token_scope": payload.get("scope"),
+            }
+        )
+    return {
+        "resource": "sensitive-data",
+        "data": {"message": "This is a protected read resource", "user": payload.get("sub"), "scope": payload.get("scope")},
+        "accessed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/resource/write")
+def resource_write(payload: dict = Depends(_require_bearer)):
+    token_scopes = set(payload.get("scope", "").split())
+    if "write" not in token_scopes:
+        storage.log_audit(
+            event_type="scope_insufficient",
+            client_id=payload.get("aud"),
+            user_id=payload.get("sub"),
+            detail=f"/resource/write access denied. Token scope='{payload.get('scope')}', required='write', jti={payload.get('jti', '')[:12]}...",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "scope_insufficient",
+                "message": f"Token scope '{payload.get('scope')}' does not include 'write'",
+                "required_scope": "write",
+                "token_scope": payload.get("scope"),
+            }
+        )
+    return {
+        "resource": "write-operation",
+        "data": {"message": "Write operation accepted", "user": payload.get("sub"), "scope": payload.get("scope")},
+        "accessed_at": datetime.now(timezone.utc).isoformat(),
     }
 
 

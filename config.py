@@ -115,14 +115,16 @@ def get_jwks():
     keys_data = load_or_create_keys()
     jwks_keys = []
     for k in keys_data.get("keys", []):
-        jwks_keys.append({
+        entry = {
             "kty": k["kty"],
             "use": k["use"],
             "alg": k["alg"],
             "kid": k["kid"],
             "n": k["n"],
-            "e": k["e"]
-        })
+            "e": k["e"],
+            "status": "active" if k.get("active") else "rotated",
+        }
+        jwks_keys.append(entry)
     return {"keys": jwks_keys}
 
 
