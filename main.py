@@ -9,7 +9,10 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from typing import Optional
 
-from config import AUTH_CODE_EXPIRES, AUTH_CODE_LENGTH, REFRESH_TOKEN_EXPIRES, rotate_keys, get_jwks, get_active_key
+from config import (
+    AUTH_CODE_EXPIRES, AUTH_CODE_LENGTH, REFRESH_TOKEN_EXPIRES,
+    rotate_keys, get_jwks, get_active_key, get_rotation_info, get_key_info, is_key_within_verification_window
+)
 from models import ClientRegistrationRequest, AuditLogEntry
 from storage import storage, _to_aware
 from jwt_utils import create_access_token, decode_and_validate_token, get_public_keys_jwks, decode_header
@@ -29,7 +32,13 @@ def _extract_token_info(token: str) -> dict:
 
 
 def _token_digest(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()[:16]
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def _short_digest(s: str) -> str:
+    if not s:
+        return "?"
+    return s[:8] + "..."
 
 
 def _require_bearer(credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)):
@@ -463,8 +472,7 @@ def introspect_token(
             )
             raise HTTPException(status_code=401, detail="invalid_client")
 
-    validate_audience = client_id if client_id else None
-    result = decode_and_validate_token(token, client_id=validate_audience)
+    result = decode_and_validate_token(token, client_id=None)
 
     if isinstance(result, str):
         storage.log_audit(
@@ -476,13 +484,13 @@ def introspect_token(
         return IntrospectResponse(active=False)
 
     token_client = result.get("aud")
-    if validate_audience and token_client != validate_audience:
+    if client_id and token_client != client_id:
         storage.log_audit(
             event_type="introspect_aud_mismatch",
             client_id=client_id,
             user_id=result.get("sub"),
             ip_address=client_ip,
-            detail=f"Token audience '{token_client}' does not match requesting client '{validate_audience}', user={result.get('sub')}, jti={result.get('jti', '')[:12]}...",
+            detail=f"Token audience '{token_client}' does not match requesting client '{client_id}', user={result.get('sub')}, jti={result.get('jti', '')}, token_digest={_token_digest(token)}",
         )
         return IntrospectResponse(active=False)
 
@@ -518,8 +526,7 @@ def verify_token_access(
             )
             raise HTTPException(status_code=401, detail="invalid_client")
 
-    validate_audience = client_id if client_id else None
-    result = decode_and_validate_token(token, client_id=validate_audience)
+    result = decode_and_validate_token(token, client_id=None)
 
     if isinstance(result, str):
         storage.log_audit(
@@ -530,7 +537,6 @@ def verify_token_access(
         )
         error_reason_map = {
             "token_expired": "token is expired",
-            "invalid_audience": "token audience does not match client_id",
             "invalid_issuer": "token issuer is invalid",
             "invalid_signature": "token signature is invalid",
             "token_revoked": "token has been revoked",
@@ -547,13 +553,13 @@ def verify_token_access(
         )
 
     token_client = result.get("aud")
-    if validate_audience and token_client != validate_audience:
+    if client_id and token_client != client_id:
         storage.log_audit(
             event_type="verify_aud_mismatch",
             client_id=client_id,
             user_id=result.get("sub"),
             ip_address=client_ip,
-            detail=f"Token audience '{token_client}' does not match requesting client '{validate_audience}', user={result.get('sub')}, jti={result.get('jti', '')[:12]}...",
+            detail=f"Token audience '{token_client}' does not match requesting client '{client_id}', user={result.get('sub')}, jti={result.get('jti', '')}, token_digest={_token_digest(token)}",
         )
         return TokenVerifyResponse(
             allowed=False,
@@ -579,7 +585,7 @@ def verify_token_access(
             client_id=token_client,
             user_id=result.get("sub"),
             ip_address=client_ip,
-            detail=f"Insufficient scope. Token has '{token_scope_str}', required '{required_scope}', missing: {missing}",
+            detail=f"Insufficient scope. Token has '{token_scope_str}', required '{required_scope}', missing: {missing}, jti={result.get('jti', '')}, token_digest={_token_digest(token)}",
         )
         return TokenVerifyResponse(
             allowed=False,
@@ -599,7 +605,7 @@ def verify_token_access(
         client_id=token_client,
         user_id=result.get("sub"),
         ip_address=client_ip,
-        detail=f"Access granted. Token scope '{token_scope_str}' covers required '{required_scope}'",
+        detail=f"Access granted. Token scope '{token_scope_str}' covers required '{required_scope}', jti={result.get('jti', '')}, token_digest={_token_digest(token)}",
     )
 
     return TokenVerifyResponse(
@@ -665,6 +671,7 @@ def get_audit_logs(
     user_id: Optional[str] = Query(None),
     start_time: Optional[str] = Query(None),
     end_time: Optional[str] = Query(None),
+    only_failures: bool = Query(False),
     limit: int = Query(100, le=500),
     offset: int = Query(0, ge=0),
 ):
@@ -688,6 +695,19 @@ def get_audit_logs(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f"Invalid time format: {e}. Use ISO 8601 (e.g., 2026-06-16T00:00:00Z)")
 
+    failure_event_types = [
+        "auth_code_replay", "refresh_token_reuse", "scope_violation",
+        "pkce_verifier_mismatch", "pkce_missing_verifier", "introspect_failed",
+        "introspect_aud_mismatch", "token_revoked", "verify_failed",
+        "verify_aud_mismatch", "scope_insufficient", "auth_failed", "token_failed",
+        "key_rotate_failed", "verify_inactive", "introspect_inactive",
+    ]
+
+    if only_failures and event_type:
+        if event_type not in failure_event_types:
+            return {"total": 0, "offset": offset, "limit": limit, "logs": [],
+                    "failure_stats": {}, "summary": {"only_failures": True}}
+
     result = storage.get_audit_logs(
         event_type=event_type,
         client_id=client_id,
@@ -698,12 +718,19 @@ def get_audit_logs(
         offset=offset,
     )
 
-    failure_event_types = [
-        "auth_code_replay", "refresh_token_reuse", "scope_violation",
-        "pkce_verifier_mismatch", "pkce_missing_verifier", "introspect_failed",
-        "introspect_aud_mismatch", "token_revoked", "verify_failed",
-        "verify_aud_mismatch", "scope_insufficient", "auth_failed", "token_failed"
-    ]
+    all_logs = result["logs"]
+    if only_failures:
+        all_logs = [log for log in all_logs if log.event_type in failure_event_types]
+        total_failures = 0
+        for et in failure_event_types:
+            if event_type and event_type != et:
+                continue
+            r = storage.get_audit_logs(
+                event_type=et, client_id=client_id, user_id=user_id,
+                start_time=start_dt, end_time=end_dt, limit=1,
+            )
+            total_failures += r["total"]
+        result["total"] = total_failures
 
     stats = {}
     for et in failure_event_types:
@@ -719,11 +746,15 @@ def get_audit_logs(
         )
         stats[et] = count_result["total"]
 
+    summary = dict(result.get("summary", {}))
+    if only_failures:
+        summary["only_failures"] = True
+
     return {
         "total": result["total"],
         "offset": result["offset"],
         "limit": result["limit"],
-        "summary": result["summary"],
+        "summary": summary,
         "failure_stats": stats,
         "logs": [
             {
@@ -735,10 +766,55 @@ def get_audit_logs(
                 "ip_address": log.ip_address,
                 "detail": log.detail,
                 "is_failure": log.event_type in failure_event_types,
+                "failure_category": _failure_category(log.event_type),
             }
-            for log in result["logs"]
+            for log in all_logs
         ],
     }
+
+
+@app.get("/audit/failures")
+def get_audit_failures(
+    request: Request,
+    client_id: Optional[str] = Query(None),
+    user_id: Optional[str] = Query(None),
+    start_time: Optional[str] = Query(None),
+    end_time: Optional[str] = Query(None),
+    limit: int = Query(50, le=500),
+    offset: int = Query(0, ge=0),
+):
+    return get_audit_logs(
+        request=request,
+        client_id=client_id,
+        user_id=user_id,
+        start_time=start_time,
+        end_time=end_time,
+        only_failures=True,
+        limit=limit,
+        offset=offset,
+    )
+
+
+def _failure_category(event_type: str) -> str:
+    categories = {
+        "auth_code_replay": "attack_detection",
+        "refresh_token_reuse": "attack_detection",
+        "scope_violation": "scope_issue",
+        "scope_insufficient": "scope_issue",
+        "pkce_verifier_mismatch": "pkce_issue",
+        "pkce_missing_verifier": "pkce_issue",
+        "introspect_aud_mismatch": "client_mismatch",
+        "verify_aud_mismatch": "client_mismatch",
+        "introspect_failed": "auth_failure",
+        "verify_failed": "auth_failure",
+        "token_failed": "auth_failure",
+        "auth_failed": "auth_failure",
+        "verify_inactive": "token_inactive",
+        "introspect_inactive": "token_inactive",
+        "token_revoked": "token_revoked",
+        "key_rotate_failed": "key_management",
+    }
+    return categories.get(event_type, "other")
 
 
 @app.get("/.well-known/openid-configuration")
@@ -772,17 +848,29 @@ def rotate_signing_key(
     if admin_secret != os.environ.get("OAUTH2_ADMIN_SECRET", "admin-secret-change-me"):
         raise HTTPException(status_code=403, detail="invalid admin secret")
 
-    result = rotate_keys(new_kid)
+    try:
+        result = rotate_keys(new_kid)
+    except ValueError as e:
+        storage.log_audit(
+            event_type="key_rotate_failed",
+            ip_address=_get_client_ip(request),
+            detail=f"Key rotation failed: {str(e)}",
+        )
+        raise HTTPException(status_code=400, detail=str(e))
+
     active_key = get_active_key()
     storage.log_audit(
         event_type="key_rotated",
         ip_address=_get_client_ip(request),
         detail=f"Signing key rotated. New active kid={active_key['kid']}, total keys={len(result['keys'])}",
     )
+
+    info = get_rotation_info()
     return {
         "status": "rotated",
         "active_kid": active_key["kid"],
         "total_keys": len(result["keys"]),
+        "rotation_info": info,
         "jwks": get_jwks(),
     }
 
@@ -791,29 +879,53 @@ def rotate_signing_key(
 def list_signing_keys(
     request: Request,
 ):
-    jwks_data = get_jwks()
-    keys_info = []
-    for k in jwks_data["keys"]:
-        keys_info.append({
+    keys = get_key_info()
+    info = get_rotation_info()
+
+    keys_detail = []
+    for k in keys:
+        key_detail = {
             "kid": k["kid"],
             "alg": k["alg"],
-            "status": k["status"],
-        })
+            "status": "active" if k.get("active") else "rotated",
+            "created_at": k.get("created_at"),
+            "rotated_at": k.get("rotated_at"),
+            "within_verification_window": is_key_within_verification_window(k, max_age_days=365),
+            "age_days": None,
+        }
+        if k.get("created_at"):
+            try:
+                created = datetime.fromisoformat(k["created_at"])
+                key_detail["age_days"] = (datetime.now(timezone.utc) - created).days
+            except Exception:
+                pass
+        keys_detail.append(key_detail)
+
     return {
-        "total": len(keys_info),
-        "keys": keys_info,
+        "total": len(keys_detail),
+        "rotation_summary": info,
+        "keys": keys_detail,
     }
 
 
 @app.get("/resource/read")
-def resource_read(payload: dict = Depends(_require_bearer)):
+def resource_read(
+    request: Request,
+    payload: dict = Depends(_require_bearer),
+):
+    token_str = ""
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        token_str = auth_header[7:]
+
     token_scopes = set(payload.get("scope", "").split())
     if "read" not in token_scopes:
         storage.log_audit(
             event_type="scope_insufficient",
             client_id=payload.get("aud"),
             user_id=payload.get("sub"),
-            detail=f"/resource/read access denied. Token scope='{payload.get('scope')}', required='read', jti={payload.get('jti', '')[:12]}...",
+            ip_address=_get_client_ip(request),
+            detail=f"/resource/read access denied. Token scope='{payload.get('scope')}', required='read', jti={payload.get('jti', '')}, token_digest={_token_digest(token_str) if token_str else 'unknown'}",
         )
         raise HTTPException(
             status_code=403,
@@ -832,14 +944,23 @@ def resource_read(payload: dict = Depends(_require_bearer)):
 
 
 @app.get("/resource/write")
-def resource_write(payload: dict = Depends(_require_bearer)):
+def resource_write(
+    request: Request,
+    payload: dict = Depends(_require_bearer),
+):
+    token_str = ""
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        token_str = auth_header[7:]
+
     token_scopes = set(payload.get("scope", "").split())
     if "write" not in token_scopes:
         storage.log_audit(
             event_type="scope_insufficient",
             client_id=payload.get("aud"),
             user_id=payload.get("sub"),
-            detail=f"/resource/write access denied. Token scope='{payload.get('scope')}', required='write', jti={payload.get('jti', '')[:12]}...",
+            ip_address=_get_client_ip(request),
+            detail=f"/resource/write access denied. Token scope='{payload.get('scope')}', required='write', jti={payload.get('jti', '')}, token_digest={_token_digest(token_str) if token_str else 'unknown'}",
         )
         raise HTTPException(
             status_code=403,
