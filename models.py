@@ -20,6 +20,8 @@ class AuthCodeRecord(BaseModel):
     created_at: datetime
     expires_at: datetime
     used: bool = False
+    code_challenge: Optional[str] = None
+    code_challenge_method: Optional[str] = None
 
 
 class RefreshTokenRecord(BaseModel):
@@ -40,6 +42,16 @@ class TokenBlacklistEntry(BaseModel):
     reason: str = ""
 
 
+class AuditLogEntry(BaseModel):
+    id: Optional[int] = None
+    event_type: str
+    timestamp: datetime
+    client_id: Optional[str] = None
+    user_id: Optional[str] = None
+    ip_address: Optional[str] = None
+    detail: str = ""
+
+
 class ClientRegistrationRequest(BaseModel):
     client_name: str
     redirect_uris: list[str]
@@ -53,6 +65,8 @@ class AuthorizeRequest(BaseModel):
     scope: str
     state: str
     user_id: str = ""
+    code_challenge: Optional[str] = None
+    code_challenge_method: Optional[str] = "S256"
 
 
 class TokenRequest(BaseModel):
@@ -63,3 +77,4 @@ class TokenRequest(BaseModel):
     client_secret: Optional[str] = None
     refresh_token: Optional[str] = None
     scope: Optional[str] = None
+    code_verifier: Optional[str] = None

@@ -25,17 +25,30 @@ def create_access_token(user_id: str, client_id: str, scope: str,
 
 def decode_and_validate_token(token: str, client_id: str | None = None) -> dict | str:
     try:
-        options = {}
+        options = {
+            "verify_signature": True,
+            "verify_exp": True,
+            "verify_iss": True,
+        }
         if client_id:
-            options["audience"] = client_id
-        payload = jwt.decode(
-            token,
-            SECRET_KEY,
-            algorithms=[ALGORITHM],
-            issuer=ISSUER,
-            audience=client_id,
-            options=options,
-        )
+            options["verify_aud"] = True
+            payload = jwt.decode(
+                token,
+                SECRET_KEY,
+                algorithms=[ALGORITHM],
+                issuer=ISSUER,
+                audience=client_id,
+                options=options,
+            )
+        else:
+            options["verify_aud"] = False
+            payload = jwt.decode(
+                token,
+                SECRET_KEY,
+                algorithms=[ALGORITHM],
+                issuer=ISSUER,
+                options=options,
+            )
     except jwt.ExpiredSignatureError:
         return "token_expired"
     except jwt.InvalidAudienceError:
